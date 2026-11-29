@@ -4376,12 +4376,15 @@ func loadEnvoysDir(dir string) ([]EnvoyEntry, map[string]*CommonConfig, error) {
 	}
 
 	// Reject duplicate match patterns — a hostname should only match one entry.
+	// The map holds the file that defined each pattern first, so the error
+	// names both files (relative to the stacks root) for the operator to fix.
 	seen := make(map[string]string, len(allEntries))
 	for _, entry := range allEntries {
+		file := filepath.Join(entry.DirPath, entry.SourceFile)
 		if prev, exists := seen[entry.Match]; exists {
-			return nil, nil, fmt.Errorf("duplicate envoy match pattern %q (also defined in %s)", entry.Match, prev)
+			return nil, nil, fmt.Errorf("duplicate envoy match pattern %q in %s (also defined in %s)", entry.Match, file, prev)
 		}
-		seen[entry.Match] = entry.Match
+		seen[entry.Match] = file
 	}
 
 	return allEntries, commons, nil

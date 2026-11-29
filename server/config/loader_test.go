@@ -3953,3 +3953,31 @@ envoys:
 		})
 	}
 }
+
+// A pattern matched by two hostcrate files must fail the load with an error
+// that names both files, so the operator knows which one to fix.
+func TestDuplicateMatchPatternNamesBothFiles(t *testing.T) {
+	dir := setupDir(t)
+
+	hostcrate := `
+envoys:
+  - match: "danlap"
+`
+	writeFile(t, filepath.Join(dir, "alexander4", "danlap.vgo"), hostcrate)
+	writeFile(t, filepath.Join(dir, "alexander4", "vigo-gw.vgo"), hostcrate)
+
+	_, err := NewConfigStore(dir, &mockProvider{secrets: map[string]string{}}, true)
+	if err == nil {
+		t.Fatal("expected a duplicate match pattern error, got nil")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`duplicate envoy match pattern "danlap"`,
+		filepath.Join("alexander4", "danlap.vgo"),
+		filepath.Join("alexander4", "vigo-gw.vgo"),
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not contain %q", msg, want)
+		}
+	}
+}
