@@ -90,7 +90,7 @@ resources:
 resources:
   - name: Set Grafana admin password
     type: exec
-    command: grafana-cli admin reset-admin-password --password-from-stdin
+    command: grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password --password-from-stdin
     stdin: "secret:grafana/admin-password"
     watch_secret: ["grafana/admin-password"]
     when: "changed"
@@ -245,7 +245,7 @@ Use `when: "changed"` to only run the command when triggered by `notify`, `subsc
 resources:
   - name: Set Grafana admin password
     type: exec
-    command: grafana-cli admin reset-admin-password --password-from-stdin
+    command: grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password --password-from-stdin
     stdin: "secret:grafana/admin-password"
     watch_secret: ["grafana/admin-password"]
     when: "changed"

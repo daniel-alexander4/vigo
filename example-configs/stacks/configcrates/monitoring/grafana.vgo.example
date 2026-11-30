@@ -45,7 +45,9 @@ resources:
     # reversible — declare 'revert: true' and `on_revert: "<undo command>"` to undo this action. Double check the below commands to ensure they are correct.
     #~ revert: false
     #~ on_revert: ""  # no safe automatic inverse — supply manually
-    command: "grafana-cli admin reset-admin-password --password-from-stdin"
+    # The agent runs this from an arbitrary working directory, so grafana cli
+    # must be told where its install and config live.
+    command: "grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password --password-from-stdin"
     stdin: "secret:vigo/grafana/admin-password"
     when: "changed"
     depends_on: [grafana-service]
@@ -63,11 +65,6 @@ resources:
     notifempty: "true"
     copytruncate: "true"
     depends_on: [install-grafana]
-
-  - name: grafana-pip-deps
-    type: pip
-    package: grafana-client
-    state: present
 
   - name: grafana-service
     type: service
