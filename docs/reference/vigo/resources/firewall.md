@@ -18,7 +18,7 @@ Manages UFW (Uncomplicated Firewall) rules idempotently.
 ## States
 
 - **`present`** -- Ensure the firewall rule exists.
-- **`absent`** -- Remove the firewall rule.
+- **`absent`** -- Remove every stored ufw rule on this `port` and `proto` with the same `action` and `direction`, whatever its source address. A rule added by hand as `ufw allow from 192.168.0.0/16 to any port 8080 proto tcp` is removed too. Works whether ufw is active or not. Reports a change only when ufw actually deleted a rule.
 
 ## Idempotency
 
@@ -91,5 +91,5 @@ Linux only (UFW). On Windows, the same `type: firewall` maps to the [firewall_wi
 ## Notes
 
 - UFW must be installed and active on the system.
-- The `action` parameter is required for `state: present` but also used for `state: absent` to identify the exact rule to delete.
+- The `action` parameter is required for `state: present`. For `state: absent` it limits removal to rules with that action (retracting an `allow` leaves a `deny` on the same port); omit it to remove rules of every action on the port.
 - Basic inbound rules use simple UFW syntax (`ufw allow 22/tcp`). When `from`, `direction`, or `comment` is specified, the executor switches to verbose syntax (`ufw allow proto ... from ... to any port ...`).

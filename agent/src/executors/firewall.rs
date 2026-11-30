@@ -52,26 +52,59 @@ impl FirewallExecutor {
 /// (`ufw allow from 10.0.0.1 to any port 68 proto udp`). Only tokens before
 /// `comment` are read, so a port number inside a comment never matches.
 fn added_rule_exists(output: &str, port: &str, proto: &str) -> bool {
-    let any_proto = proto.is_empty() || proto == "any";
-    output.lines().any(|line| {
+    added_rules(output).any(|tokens| rule_targets(&tokens, port, proto))
+}
+
+/// Yields each `ufw show added` rule as its tokens, `ufw` first, cut before
+/// `comment` so a port number inside a comment is never read.
+fn added_rules(output: &str) -> impl Iterator<Item = Vec<&str>> {
+    output.lines().filter_map(|line| {
         let tokens: Vec<&str> = line
             .split_whitespace()
             .take_while(|t| *t != "comment")
             .collect();
-        if tokens.first() != Some(&"ufw") {
-            return false;
-        }
-        let after = |key: &str| tokens.windows(2).find(|w| w[0] == key).map(|w| w[1]);
-        if tokens.contains(&"port") {
-            // Full form: the port and proto are keyword arguments.
-            return after("port") == Some(port) && (any_proto || after("proto") == Some(proto));
-        }
-        // Short form: `PORT/PROTO`, or a bare `PORT` that covers every proto.
-        tokens.iter().any(|t| match t.split_once('/') {
-            Some((p, pr)) => p == port && (any_proto || pr == proto),
-            None => *t == port,
-        })
+        (tokens.first() == Some(&"ufw")).then_some(tokens)
     })
+}
+
+/// Reports whether a rule's tokens target `port` (and `proto`, unless
+/// empty/"any"), in either short or full form.
+fn rule_targets(tokens: &[&str], port: &str, proto: &str) -> bool {
+    let any_proto = proto.is_empty() || proto == "any";
+    let after = |key: &str| tokens.windows(2).find(|w| w[0] == key).map(|w| w[1]);
+    if tokens.contains(&"port") {
+        // Full form: the port and proto are keyword arguments.
+        return after("port") == Some(port) && (any_proto || after("proto") == Some(proto));
+    }
+    // Short form: `PORT/PROTO`, or a bare `PORT` that covers every proto.
+    tokens.iter().any(|t| match t.split_once('/') {
+        Some((p, pr)) => p == port && (any_proto || pr == proto),
+        None => *t == port,
+    })
+}
+
+/// The `ufw delete` arguments for every stored rule that `state: absent`
+/// must remove: same port and proto, same action (any action when none is
+/// given), same direction — whatever its source address. Matching on the
+/// stored rule rather than rebuilding it from the resource's params is what
+/// lets a rule scoped to a source range (`from 192.168.0.0/16`) be removed;
+/// a rebuilt `ufw delete allow 8080/tcp` names a different rule, which ufw
+/// reports as non-existent while exiting 0.
+fn rules_to_delete(output: &str, action: &str, direction: &str, port: &str, proto: &str) -> Vec<Vec<String>> {
+    added_rules(output)
+        .filter(|tokens| {
+            let rule_action = tokens.get(1).copied().unwrap_or("");
+            let rule_direction = if tokens.get(2) == Some(&"out") { "out" } else { "in" };
+            (action.is_empty() || rule_action == action)
+                && rule_direction == direction
+                && rule_targets(tokens, port, proto)
+        })
+        .map(|tokens| {
+            std::iter::once("delete".to_string())
+                .chain(tokens[1..].iter().map(|t| t.to_string()))
+                .collect()
+        })
+        .collect()
 }
 
 impl Executor for FirewallExecutor {
@@ -162,50 +195,57 @@ impl Executor for FirewallExecutor {
                 }
             }
             "absent" => {
-                if !self.rule_exists(&port, proto_str) {
+                // `ufw show added` lists stored rules whether ufw is active or
+                // not, as the exact commands that added them.
+                let added = match self.runner.run("ufw", &["show", "added"]) {
+                    Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+                    Ok(o) => {
+                        result.error = Some(format!("ufw show added: {}", String::from_utf8_lossy(&o.stderr)));
+                        result.duration_ms = start.elapsed().as_millis() as i32;
+                        return result;
+                    }
+                    Err(e) => {
+                        result.error = Some(format!("ufw show added: {}", e));
+                        result.duration_ms = start.elapsed().as_millis() as i32;
+                        return result;
+                    }
+                };
+
+                let deletions = rules_to_delete(&added, &action, direction, &port, proto_str);
+                if deletions.is_empty() {
                     result.action = Action::None;
                     result.duration_ms = start.elapsed().as_millis() as i32;
                     return result;
                 }
 
-                result.action = Action::Deleted;
-                result.changed = true;
-
                 if dry_run {
+                    result.action = Action::Deleted;
+                    result.changed = true;
                     result.duration_ms = start.elapsed().as_millis() as i32;
                     return result;
                 }
 
-                // Mirror the add logic: simple form for basic inbound,
-                // verbose form otherwise.
-                let mut args: Vec<String> = vec!["delete".into()];
-                if from != "any" || direction != "in" {
-                    args.push(action.clone());
-                    if direction != "in" {
-                        args.push(direction.into());
+                // ufw exits 0 for "Could not delete non-existent rule", so a
+                // change is claimed only when it says a rule was deleted.
+                for args in &deletions {
+                    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    match self.runner.run("ufw", &arg_refs) {
+                        Ok(o) if !o.status.success() => {
+                            let stderr = String::from_utf8_lossy(&o.stderr);
+                            result.error = Some(format!("ufw delete: {}", stderr));
+                            break;
+                        }
+                        Ok(o) => {
+                            if String::from_utf8_lossy(&o.stdout).contains("Rule deleted") {
+                                result.action = Action::Deleted;
+                                result.changed = true;
+                            }
+                        }
+                        Err(e) => {
+                            result.error = Some(format!("ufw delete: {}", e));
+                            break;
+                        }
                     }
-                    if !proto_str.is_empty() {
-                        args.extend(["proto".into(), proto_str.into()]);
-                    }
-                    args.extend(["from".into(), from.into(), "to".into(), "any".into(), "port".into(), port.clone()]);
-                } else {
-                    let port_spec = if !proto_str.is_empty() {
-                        format!("{}/{}", port, proto_str)
-                    } else {
-                        port.clone()
-                    };
-                    args.push(action.clone());
-                    args.push(port_spec);
-                }
-
-                let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                match self.runner.run("ufw", &arg_refs) {
-                    Ok(o) if !o.status.success() => {
-                        let stderr = String::from_utf8_lossy(&o.stderr);
-                        result.error = Some(format!("ufw delete: {}", stderr));
-                    }
-                    Err(e) => result.error = Some(format!("ufw delete: {}", e)),
-                    _ => {}
                 }
             }
             _ => {
@@ -308,55 +348,95 @@ mod tests {
 
     #[test]
     fn absent_rule_not_found() {
-        let ufw_status = ok_output(
-            "Status: active\n\
-             22/tcp                     ALLOW IN    Anywhere\n",
-        );
-        let mock = MockRunner::new(vec![ufw_status]);
-        let exec = FirewallExecutor {
-            runner: Box::new(mock),
-        };
+        let (exec, calls) = firewall_with(vec![ok_output(UFW_ADDED)]);
         let result = exec.execute(
             &make_params(&[("port", "443"), ("proto", "tcp"), ("state", "absent")]),
             false,
         );
         assert_eq!(result.action, Action::None);
         assert!(!result.changed);
+        assert_eq!(calls.lock().unwrap().len(), 1, "show added only, no delete");
     }
 
     #[test]
     fn absent_rule_deleted() {
-        let ufw_status = ok_output(
-            "Status: active\n\
-             22/tcp                     ALLOW IN    Anywhere\n\
-             443/tcp                    ALLOW IN    Anywhere\n",
-        );
-        let ufw_delete = ok_output("Rule deleted");
-        let mock = MockRunner::new(vec![ufw_status, ufw_delete]);
-        let calls = mock.calls.clone();
-        let exec = FirewallExecutor {
-            runner: Box::new(mock),
-        };
+        let (exec, calls) = firewall_with(vec![ok_output(UFW_ADDED), ok_output("Rule deleted\nRule deleted (v6)\n")]);
         let result = exec.execute(
-            &make_params(&[
-                ("port", "443"),
-                ("proto", "tcp"),
-                ("action", "allow"),
-                ("state", "absent"),
-            ]),
+            &make_params(&[("port", "22"), ("proto", "tcp"), ("action", "allow"), ("state", "absent")]),
             false,
         );
         assert_eq!(result.action, Action::Deleted);
         assert!(result.changed);
         assert!(result.error.is_none());
-
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].0, "ufw");
-        assert!(calls[1].1.contains(&"delete".to_string()));
-        // Basic inbound delete uses simple form: ufw delete allow 443/tcp
-        assert!(calls[1].1.contains(&"443/tcp".to_string()), "expected simple form for basic inbound delete");
-        assert!(!calls[1].1.contains(&"in".to_string()), "simple form must not include 'in' direction");
+        // The stored rule is deleted as stored, minus its comment.
+        assert_eq!(calls[1].1, vec!["delete", "allow", "22/tcp"]);
+    }
+
+    // The danlap case: a rule scoped to a source range. Rebuilding the delete
+    // from the resource's params (`ufw delete allow 8080/tcp`) names a
+    // different rule, so it must be deleted in its stored form.
+    #[test]
+    fn absent_deletes_source_scoped_rule() {
+        let added = "ufw allow from 192.168.0.0/16 to any port 8080 proto tcp\n";
+        let (exec, calls) = firewall_with(vec![ok_output(added), ok_output("Rule deleted\n")]);
+        let result = exec.execute(
+            &make_params(&[("port", "8080"), ("proto", "tcp"), ("action", "allow"), ("state", "absent")]),
+            false,
+        );
+        assert_eq!(result.action, Action::Deleted);
+        assert!(result.changed);
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls[1].1,
+            vec!["delete", "allow", "from", "192.168.0.0/16", "to", "any", "port", "8080", "proto", "tcp"]
+        );
+    }
+
+    // ufw exits 0 when nothing matched; that must not read as a change.
+    #[test]
+    fn absent_nonexistent_delete_is_not_a_change() {
+        let (exec, _) = firewall_with(vec![ok_output(UFW_ADDED), ok_output("Could not delete non-existent rule\n")]);
+        let result = exec.execute(
+            &make_params(&[("port", "22"), ("proto", "tcp"), ("action", "allow"), ("state", "absent")]),
+            false,
+        );
+        assert_eq!(result.action, Action::None);
+        assert!(!result.changed);
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn absent_dry_run_does_not_delete() {
+        let (exec, calls) = firewall_with(vec![ok_output(UFW_ADDED)]);
+        let result = exec.execute(
+            &make_params(&[("port", "22"), ("proto", "tcp"), ("action", "allow"), ("state", "absent")]),
+            true,
+        );
+        assert_eq!(result.action, Action::Deleted);
+        assert!(result.changed);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rules_to_delete_matching() {
+        let added = "ufw allow from 192.168.1.78 to any port 68 proto udp comment 'trusted 53'\n\
+            ufw deny 68/udp\n\
+            ufw allow out 53/udp\n\
+            ufw allow 53/udp\n";
+        // Action is matched: retracting the allow leaves the deny.
+        assert_eq!(
+            rules_to_delete(added, "allow", "in", "68", "udp"),
+            vec![vec!["delete", "allow", "from", "192.168.1.78", "to", "any", "port", "68", "proto", "udp"]]
+        );
+        // No action given: every rule on the port goes.
+        assert_eq!(rules_to_delete(added, "", "in", "68", "udp").len(), 2);
+        // Direction is matched.
+        assert_eq!(rules_to_delete(added, "allow", "out", "53", "udp"), vec![vec!["delete", "allow", "out", "53/udp"]]);
+        assert_eq!(rules_to_delete(added, "allow", "in", "53", "udp"), vec![vec!["delete", "allow", "53/udp"]]);
+        // Proto is matched, and a port in a comment never is.
+        assert!(rules_to_delete(added, "allow", "in", "68", "tcp").is_empty());
     }
 
     #[test]
